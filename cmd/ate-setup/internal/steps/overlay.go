@@ -36,6 +36,7 @@ import (
 	"go.ate.dev/substrate/cmd/ate-setup/internal/images"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/kustomize"
 	"go.ate.dev/substrate/cmd/ate-setup/internal/log"
+	"go.ate.dev/substrate/internal/atenet"
 )
 
 const (
@@ -452,14 +453,20 @@ patches:
 
 // The bundle uses a directory mount because subPath mounts do not observe ConfigMap updates.
 const (
-	egressUpstreamCABundleDir  = "/run/egress-upstream-ca"
-	egressUpstreamCABundleFile = "ca-bundle.pem"
+	egressUpstreamCABundleDir  = atenet.EgressUpstreamCABundleDir
+	egressUpstreamCABundleFile = atenet.EgressUpstreamCABundleFile
 )
 
 // patchAtenetEgressUpstreamCABundle makes the bundle the roots the forward
 // proxy clusters trust. Its SDS resource watches the mounted directory so
 // Envoy reloads the bundle when kubelet swaps it.
 func patchAtenetEgressUpstreamCABundle(raw []byte, bundle config.EgressUpstreamCABundle) ([]byte, error) {
+	var indented strings.Builder
+	for _, line := range strings.Split(strings.TrimSuffix(atenet.EgressUpstreamCABundleSDS(), "\n"), "\n") {
+		indented.WriteString("          ")
+		indented.WriteString(line)
+		indented.WriteByte('\n')
+	}
 	patches := fmt.Sprintf(`  - target:
       version: v1
       kind: ConfigMap
@@ -467,15 +474,9 @@ func patchAtenetEgressUpstreamCABundle(raw []byte, bundle config.EgressUpstreamC
       namespace: ate-system
     patch: |
       - op: replace
-        path: /data/sds-egress-upstream-validation.yaml
+        path: /data/%s
         value: |
-          resources:
-          - "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.Secret
-            name: egress_upstream_validation_context
-            validation_context:
-              trusted_ca: { filename: %[1]s/%[2]s }
-              watched_directory: { path: %[1]s }
-`, egressUpstreamCABundleDir, egressUpstreamCABundleFile)
+%s`, atenet.EgressUpstreamValidationSDSKey, indented.String())
 	return kustomizePatches(raw, patches+egressUpstreamCABundleMountPatch(bundle, "envoy"))
 }
 
@@ -597,134 +598,17 @@ func (e *Env) patchAtenetEgressManifest() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("reading egress manifest: %w", err)
 	}
-
-	spec := e.Cfg.AdditionalEgressExtprocService
-	parts := strings.Split(spec, "/")
-	namespace := parts[0]
-	svcPort := strings.Split(parts[1], ":")
-	service := svcPort[0]
-	port := svcPort[1]
-
-	address := fmt.Sprintf("%s.%s.svc.cluster.local", service, namespace)
-	serverName := fmt.Sprintf("%s.%s.svc", service, namespace)
-
-	filterBlock := emitAdditionalEgressExtprocFilter()
-	clusterBlock := emitAdditionalEgressExtprocCluster(address, port, serverName)
-
-	lines := strings.Split(string(raw), "\n")
-	var out []string
-	filtersReplaced := 0
-	clustersReplaced := 0
-
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "#ATE_MITM_EXTPROC_FILTER") {
-			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-			for _, fLine := range strings.Split(filterBlock, "\n") {
-				if fLine == "" {
-					out = append(out, "")
-				} else {
-					out = append(out, indent+fLine)
-				}
-			}
-			filtersReplaced++
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#ATE_MITM_EXTPROC_CLUSTER") {
-			indent := line[:len(line)-len(strings.TrimLeft(line, " \t"))]
-			for _, cLine := range strings.Split(clusterBlock, "\n") {
-				if cLine == "" {
-					out = append(out, "")
-				} else {
-					out = append(out, indent+cLine)
-				}
-			}
-			clustersReplaced++
-			continue
-		}
-		out = append(out, line)
+	patched, err := atenet.SpliceAdditionalEgressExtproc(raw, e.Cfg.AdditionalEgressExtprocService)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", e.atenetEgressManifestPath(), err)
 	}
-
-	if filtersReplaced != 2 || clustersReplaced != 1 {
-		return nil, fmt.Errorf("expected 2 filter markers and 1 cluster marker in %s, found %d and %d",
-			e.atenetEgressManifestPath(), filtersReplaced, clustersReplaced)
-	}
-
-	return []byte(strings.Join(out, "\n")), nil
+	return patched, nil
 }
 
-const additionalEgressExtprocCluster = "additional_egress_ext_proc"
-
-func emitAdditionalEgressExtprocFilter() string {
-	return `- name: envoy.filters.http.ext_proc
-  typed_config:
-    "@type": type.googleapis.com/envoy.extensions.filters.http.ext_proc.v3.ExternalProcessor
-    grpc_service:
-      envoy_grpc:
-        cluster_name: additional_egress_ext_proc
-      timeout: 2s
-    failure_mode_allow: false
-    message_timeout: 2s
-    request_attributes:
-    - filter_state['dev.ate.actor.identity']
-    processing_mode:
-      request_header_mode: SEND
-      response_header_mode: SKIP
-      request_body_mode: NONE
-      response_body_mode: NONE
-      request_trailer_mode: SKIP
-      response_trailer_mode: SKIP
-    mutation_rules:
-      disallow_system: true
-      disallow_is_error: true`
-}
+const additionalEgressExtprocCluster = atenet.AdditionalEgressExtprocCluster
 
 func emitAdditionalEgressExtprocCluster(address, port, serverName string) string {
-	return fmt.Sprintf(`- name: %s
-  type: STRICT_DNS
-  lb_policy: ROUND_ROBIN
-  connect_timeout: 1s
-  typed_extension_protocol_options:
-    envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
-      "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
-      explicit_http_config:
-        http2_protocol_options: {}
-  transport_socket:
-    name: envoy.transport_sockets.tls
-    typed_config:
-      "@type": type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext
-      sni: %s
-      common_tls_context:
-        tls_params:
-          tls_minimum_protocol_version: TLSv1_3
-          tls_maximum_protocol_version: TLSv1_3
-        tls_certificate_sds_secret_configs:
-        - name: podidentity_client_cert
-          sds_config:
-            resource_api_version: V3
-            path_config_source:
-              path: /etc/envoy/sds-podidentity-cert.yaml
-        combined_validation_context:
-          default_validation_context:
-            match_typed_subject_alt_names:
-            - san_type: DNS
-              matcher:
-                exact: %s
-          validation_context_sds_secret_config:
-            name: servicedns_validation_context
-            sds_config:
-              resource_api_version: V3
-              path_config_source:
-                path: /etc/envoy/sds-servicedns-validation.yaml
-  load_assignment:
-    cluster_name: %s
-    endpoints:
-    - lb_endpoints:
-      - endpoint:
-          address:
-            socket_address:
-              address: %s
-              port_value: %s`, additionalEgressExtprocCluster, serverName, serverName, additionalEgressExtprocCluster, address, port)
+	return atenet.EmitAdditionalEgressExtprocCluster(address, port, serverName)
 }
 
 // checkEgressUpstreamCABundle refuses a bundle that is missing or is not a

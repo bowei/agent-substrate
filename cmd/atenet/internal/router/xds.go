@@ -702,6 +702,19 @@ func (x *XdsServer) UpdateSnapshot() error {
 	return x.snapshot.SetSnapshot(context.Background(), NodeID, snapshot)
 }
 
+// Snapshot returns the currently cached xDS snapshot for NodeID.
+func (x *XdsServer) Snapshot() (*cachev3.Snapshot, error) {
+	raw, err := x.snapshot.GetSnapshot(NodeID)
+	if err != nil {
+		return nil, fmt.Errorf("reading cached xDS snapshot for %q: %w", NodeID, err)
+	}
+	snap, ok := raw.(*cachev3.Snapshot)
+	if !ok {
+		return nil, fmt.Errorf("unexpected snapshot type %T", raw)
+	}
+	return snap, nil
+}
+
 func (x *XdsServer) Serve(ctx context.Context, lis net.Listener) error {
 	// Ensure a first snapshot is deployed
 	if err := x.UpdateSnapshot(); err != nil {

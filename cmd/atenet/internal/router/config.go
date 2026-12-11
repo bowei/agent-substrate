@@ -148,13 +148,17 @@ type routerConfig struct {
 	RouterServiceName string
 	Kubeconfig        string
 	AteapiAddr        string
-	XdsPort           int
-	ExtprocPort       int
-	ExtprocAddr       string
-	StatusPort        int
-	StatusAddr        string
-	HealthInterval    time.Duration
-	HttpsPort         int
+	// XdsOnly starts only the local Envoy xDS server without connecting to
+	// Kubernetes or ateapi, starting ext_proc, or validating on-disk CA files.
+	// Intended for local xDS inspection and proxy testing.
+	XdsOnly        bool
+	XdsPort        int
+	ExtprocPort    int
+	ExtprocAddr    string
+	StatusPort     int
+	StatusAddr     string
+	HealthInterval time.Duration
+	HttpsPort      int
 	// ConnectTLSPort is the listener port for CONNECT-tunneled traffic.
 	// Non-positive disables the listener.
 	ConnectTLSPort int
@@ -344,6 +348,9 @@ func (c routerConfig) validate() error {
 	}
 	if c.ClientCertSDSPath != "" && (!c.Mode.ServesEgress() || c.atenetRouter() != atenetRouterEnvoy) {
 		return fmt.Errorf("--client-cert-sds-uds-path only applies to the egress gateway with the Envoy dataplane")
+	}
+	if c.XdsOnly && (!c.Mode.ServesIngress() || c.atenetRouter() != atenetRouterEnvoy) {
+		return fmt.Errorf("--xds-only only applies to --mode=ingress with --atenet-dataplane=envoy")
 	}
 	if c.DrainDelay < 0 {
 		return fmt.Errorf("--drain-delay must not be negative, got %s", c.DrainDelay)

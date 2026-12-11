@@ -90,47 +90,58 @@ func (s *RouterServer) startEnvoyDataplane(ctx context.Context, g *errgroup.Grou
 // newEnvoyXdsServer applies the router configuration to a new xDS server and
 // builds its snapshot.
 func (s *RouterServer) newEnvoyXdsServer(ctx context.Context, parkCfg ingress.ParkedRequestConfig, traceRootSamplingPercent float64) (*XdsServer, error) {
-	xdsSrv := NewXdsServer(s.cfg.XdsPort)
-	xdsSrv.SetConfig(s.cfg.ExtprocPort, s.cfg.ExtprocAddr)
-	xdsSrv.SetConnectTLSPort(s.cfg.ConnectTLSPort)
-	setOtlpCollector(ctx, xdsSrv, s.cfg.OtlpCollectorAddress)
+	return buildEnvoyXdsServer(ctx, s.cfg, parkCfg, traceRootSamplingPercent, !s.cfg.XdsOnly)
+}
+
+// buildEnvoyXdsServer builds and populates an XdsServer solely from cfg,
+// parkCfg, and traceRootSamplingPercent. When verifyClientCAFile is false
+// (offline config dumps and --xds-only mode), it skips reading
+// --ingress-client-ca-file from disk because the snapshot only embeds the file
+// path in its SDS DataSource.
+func buildEnvoyXdsServer(ctx context.Context, cfg routerConfig, parkCfg ingress.ParkedRequestConfig, traceRootSamplingPercent float64, verifyClientCAFile bool) (*XdsServer, error) {
+	xdsSrv := NewXdsServer(cfg.XdsPort)
+	xdsSrv.SetConfig(cfg.ExtprocPort, cfg.ExtprocAddr)
+	xdsSrv.SetConnectTLSPort(cfg.ConnectTLSPort)
+	setOtlpCollector(ctx, xdsSrv, cfg.OtlpCollectorAddress)
 	xdsSrv.SetTraceRootSamplingPercent(traceRootSamplingPercent)
 
-	xdsSrv.SetRouteTimeout(s.cfg.RouteTimeout)
-	xdsSrv.SetExtProcMaxRequests(s.cfg.extProcMaxRequests())
+	xdsSrv.SetRouteTimeout(cfg.RouteTimeout)
+	xdsSrv.SetExtProcMaxRequests(cfg.extProcMaxRequests())
 	if parkCfg.Enabled() {
 		// Envoy must keep a parked request open at least as long as the router
 		// will hold it; add a margin so the router surfaces its own 503 first.
 		xdsSrv.SetExtProcMessageTimeout(parkCfg.Budget + ingress.ExtProcTimeoutMargin)
 	}
 
-	xdsSrv.SetTlsConfig(s.cfg.HttpsPort, s.cfg.EnvoyCertPath)
-	// Envoy is what reads the bundle, but it would only surface a bad one as
-	// a listener that never warms. Parse it here so the router fails startup
-	// instead.
-	if _, err := credbundle.ParsePool(s.cfg.IngressAuth.ClientCAFile); err != nil {
-		return nil, fmt.Errorf("loading --ingress-client-ca-file: %w", err)
+	xdsSrv.SetTlsConfig(cfg.HttpsPort, cfg.EnvoyCertPath)
+	if verifyClientCAFile {
+		// Envoy is what reads the bundle, but it would only surface a bad one as
+		// a listener that never warms. Parse it here so the router fails startup
+		// instead.
+		if _, err := credbundle.ParsePool(cfg.IngressAuth.ClientCAFile); err != nil {
+			return nil, fmt.Errorf("loading --ingress-client-ca-file: %w", err)
+		}
 	}
-	xdsSrv.SetDownstreamClientAuth(s.cfg.IngressAuth.ClientCAFile, s.cfg.IngressAuth.AllowedSPIFFEIDs)
-	if len(s.cfg.IngressAuth.AllowedSPIFFEIDs) == 0 {
+	xdsSrv.SetDownstreamClientAuth(cfg.IngressAuth.ClientCAFile, cfg.IngressAuth.AllowedSPIFFEIDs)
+	if len(cfg.IngressAuth.AllowedSPIFFEIDs) == 0 {
 		slog.InfoContext(ctx, "No --ingress-allowed-spiffe-ids, so the router serves no traffic")
 	} else {
 		slog.InfoContext(ctx, "TLS ingress listeners require client certificates",
-			slog.String("client_ca_file", s.cfg.IngressAuth.ClientCAFile),
-			slog.Any("allowed_spiffe_ids", s.cfg.IngressAuth.AllowedSPIFFEIDs))
+			slog.String("client_ca_file", cfg.IngressAuth.ClientCAFile),
+			slog.Any("allowed_spiffe_ids", cfg.IngressAuth.AllowedSPIFFEIDs))
 	}
-	xdsSrv.SetUpstreamTls(s.cfg.UpstreamCredentialBundlePath, s.cfg.UpstreamTrustBundlePath)
-	xdsSrv.SetUpstreamConnect(s.cfg.UpstreamConnect)
-	ingressCache := s.cfg.Gates.IsEnabled(preview.GateIngressCache)
+	xdsSrv.SetUpstreamTls(cfg.UpstreamCredentialBundlePath, cfg.UpstreamTrustBundlePath)
+	xdsSrv.SetUpstreamConnect(cfg.UpstreamConnect)
+	ingressCache := cfg.Gates != nil && cfg.Gates.IsEnabled(preview.GateIngressCache)
 	if ingressCache {
-		if err := s.cfg.IngressCache.validate(); err != nil {
+		if err := cfg.IngressCache.validate(); err != nil {
 			return nil, err
 		}
 	}
-	xdsSrv.SetIngressCache(ingressCache, s.cfg.IngressCache)
+	xdsSrv.SetIngressCache(ingressCache, cfg.IngressCache)
 	slog.InfoContext(ctx, "Ingress cache", slog.Bool("enabled", ingressCache),
-		slog.Duration("ttl", s.cfg.IngressCache.TTL),
-		slog.Int("max_cached_actors", s.cfg.IngressCache.MaxCachedActors))
+		slog.Duration("ttl", cfg.IngressCache.TTL),
+		slog.Int("max_cached_actors", cfg.IngressCache.MaxCachedActors))
 
 	// The snapshot is a pure function of the configuration applied above, so it
 	// is built exactly once; an Envoy that connects later is served from the

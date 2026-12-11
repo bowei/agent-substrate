@@ -82,10 +82,10 @@ func NewRouterServer(cfg routerConfig) (*RouterServer, error) {
 
 	// Only ingress needs Kubernetes: the EndpointSlice resolver for the ateapi
 	// connection, the health checker, and the status page read from it. An
-	// egress-only instance is pure ext_proc and deliberately runs without any
-	// cluster access at all, so do not even build the client — in-cluster
-	// config would only fail for want of RBAC.
-	if cfg.Mode.ServesIngress() {
+	// egress-only or --xds-only instance needs no cluster access at all, so do
+	// not even build the client — in-cluster config would only fail for want of
+	// RBAC or a local kubeconfig.
+	if cfg.Mode.ServesIngress() && !cfg.XdsOnly {
 		k8sCfg, err := config.GetConfig()
 		if err != nil {
 			if cfg.Kubeconfig != "" {
@@ -144,6 +144,22 @@ func (s *RouterServer) Run(ctx context.Context) error {
 		return err
 	}
 	slog.InfoContext(ctx, "atenet router starting", slog.String("version", version.Version))
+
+	if s.cfg.XdsOnly {
+		sampling := serverboot.ResolveTraceSampling(ctx, serverboot.ParentRatioSampling(dataPlaneTraceRatio))
+		xdsSrv, err := s.newEnvoyXdsServer(ctx, parkCfg, sampling.RootSamplingPercent())
+		if err != nil {
+			return err
+		}
+		addr := xdsListenAddress(s.cfg.XdsPort)
+		slog.InfoContext(ctx, "Starting standalone Envoy xDS Server (--xds-only)", slog.String("address", addr))
+		lis, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("failed to listen on %s: %w", addr, err)
+		}
+		defer lis.Close()
+		return xdsSrv.Serve(shutdownCtx, lis)
+	}
 
 	// Tracing must be initialized before constructing the ateapi gRPC client
 	// below, because otelgrpc.NewClientHandler captures the global
